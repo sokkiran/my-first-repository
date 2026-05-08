@@ -1,0 +1,120 @@
+---
+- name: RHEL 8 → RHEL 9.6 Upgrade Playbook
+  hosts: all
+  become: yes
+  vars:
+    backup_dir: "/var/backups/rhel_upgrade"
+    rhui_96_url: "http://your.repo.server/rhui/rhel-9.6-rhui.iso"
+    rhui_96_path: "/tmp/rhel-9.6-rhui.iso"
+    rhui_88_path: "/tmp/rhel-8.8-rhui.iso"
+    notify_email: "ops-team@example.com"
+
+  tasks:
+    - name: Create backup directory
+      file:
+        path: "{{ backup_dir }}"
+        state: directory
+        mode: '0755'
+
+    - name: Backup configs
+      copy:
+        src: "{{ item }}"
+        dest: "{{ backup_dir }}/{{ item | basename }}.{{ ansible_date_time.iso8601 }}"
+        remote_src: yes
+      loop:
+        - /etc/hosts
+        - /etc/resolv.conf
+        - /etc/sysctl.conf
+
+    - name: Clean old leapp files
+      file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /var/log/leapp
+        - /var/lib/leapp
+        - /etc/leapp
+      ignore_errors: yes
+
+    - name: Download RHUI image for RHEL 9.6
+      get_url:
+        url: "{{ rhui_96_url }}"
+        dest: "{{ rhui_96_path }}"
+
+    - name: Remove RHUI image for RHEL 8.8
+      file:
+        path: "{{ rhui_88_path }}"
+        state: absent
+      ignore_errors: yes
+
+    - name: Install RHUI image for RHEL 9.6
+      command: "yum localinstall -y {{ rhui_96_path }}"
+
+    - name: Apply patches
+      yum:
+        name: "*"
+        state: latest
+
+    - name: Run leapp pre-upgrade
+      command: "leapp preupgrade"
+      register: leapp_preupgrade
+
+    - name: Check leapp inhibitors
+      shell: "grep -i inhibitor /var/log/leapp/leapp-report.txt || true"
+      register: leapp_inhibitors
+
+    - name: Fail if inhibitors found
+      fail:
+        msg: "Leapp inhibitors detected. Review /var/log/leapp/leapp-report.txt"
+      when: leapp_inhibitors.stdout != ""
+
+    - name: Run leapp upgrade
+      command: "leapp upgrade"
+      when: leapp_inhibitors.stdout == ""
+
+    - name: Reboot system
+      reboot:
+
+    - name: Restore backed up config files
+      copy:
+        src: "{{ item }}"
+        dest: "/etc/{{ item | basename | regex_replace('\\..*','') }}"
+        remote_src: yes
+      with_fileglob:
+        - "{{ backup_dir }}/*"
+      ignore_errors: yes
+
+    - name: Gather system facts
+      setup:
+
+    - name: Collect kernel version
+      command: "uname -r"
+      register: kernel_version
+
+    - name: Collect RHEL version
+      command: "cat /etc/redhat-release"
+      register: rhel_version
+
+    - name: Display validation summary
+      debug:
+        msg:
+          - "OS Release: {{ rhel_version.stdout }}"
+          - "Kernel: {{ kernel_version.stdout }}"
+          - "Hostname: {{ ansible_hostname }}"
+          - "IP: {{ ansible_default_ipv4.address }}"
+
+    - name: Notify ops team of migration success
+      mail:
+        host: localhost
+        to: "{{ notify_email }}"
+        subject: "RHEL Upgrade Completed on {{ inventory_hostname }}"
+        body: |
+          The system {{ inventory_hostname }} has been successfully upgraded.
+
+          OS Release: {{ rhel_version.stdout }}
+          Kernel: {{ kernel_version.stdout }}
+          Hostname: {{ ansible_hostname }}
+          IP Address: {{ ansible_default_ipv4.address }}
+
+          Backups restored from {{ backup_dir }}.
+          Please validate services and release the system.
